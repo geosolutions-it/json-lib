@@ -99,6 +99,35 @@ public class JSONSerializer {
      * @throws JSONException if the object can not be converted
      */
     public static JSON toJSON(Object object, JsonConfig jsonConfig) {
+        // Backstop only: the parser depth limit is the real protection. A
+        // StackOverflowError is converted to a JSONException at the outermost
+        // call of this thread only, so nested calls neither convert it nor
+        // trigger the JSONException retry below on an already exhausted stack.
+        int[] level = TO_JSON_LEVEL.get();
+        boolean outermost = level[0] == 0;
+        level[0]++;
+        try {
+            return toJSONInternal(object, jsonConfig);
+        } catch (StackOverflowError soe) {
+            if (outermost) {
+                // the unwinding skipped removeInstance(), which would report false cycles later
+                AbstractJSON.clearInstances();
+                throw new JSONException("Maximum nesting depth exceeded (stack overflow)", soe);
+            }
+            throw soe;
+        } finally {
+            level[0]--;
+        }
+    }
+
+    private static final ThreadLocal<int[]> TO_JSON_LEVEL = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[1];
+        }
+    };
+
+    private static JSON toJSONInternal(Object object, JsonConfig jsonConfig) {
         JSON json = null;
         if (object == null) {
             json = JSONNull.getInstance();

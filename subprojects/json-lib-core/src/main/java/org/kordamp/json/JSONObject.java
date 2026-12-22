@@ -662,6 +662,7 @@ public final class JSONObject extends AbstractJSON implements JSON, Map<String, 
 
         public static JSONObject fromJSONTokener(JSONTokener tokener, JsonConfig jsonConfig) {
 
+            tokener.enterNesting();
             try {
                 char c;
                 String key;
@@ -735,7 +736,15 @@ public final class JSONObject extends AbstractJSON implements JSON, Map<String, 
                             continue;
                         }
                         if (jsonPropertyFilter == null || !jsonPropertyFilter.apply(tokener, key, v)) {
-                            if (jsonObject.properties.containsKey(key)) {
+                            if ((v instanceof JSONObject || v instanceof JSONArray)
+                                && jsonConfig.findJsonValueProcessor(v.getClass(), key) == null) {
+                                // Already-parsed child: attach it directly instead of
+                                // deep-copying it through processValue()/toJSON(), which
+                                // made parsing of nested input super-linear.
+                                boolean duplicate = jsonObject.properties.containsKey(key);
+                                jsonObject.putParsedChild(key, v, jsonConfig);
+                                firePropertySetEvent(key, v, duplicate, jsonConfig);
+                            } else if (jsonObject.properties.containsKey(key)) {
                                 // Parsed JSON text should not go through
                                 // programmatic single-quote normalization.
                                 jsonObject.accumulateInternal(key, v, jsonConfig, false);
@@ -778,7 +787,8 @@ public final class JSONObject extends AbstractJSON implements JSON, Map<String, 
                             .trim();
                         value = new JSONFunction(
                             (params != null) ? StringUtils.split(params, ",") : null, text);
-                        if (jsonPropertyFilter == null || !jsonPropertyFilter.apply(tokener, key, value)) {
+                        if (!exclusions.contains(key)
+                            && (jsonPropertyFilter == null || !jsonPropertyFilter.apply(tokener, key, value))) {
                             if (jsonObject.properties.containsKey(key)) {
                                 jsonObject.accumulateInternal(key, value, jsonConfig, false);
                                 firePropertySetEvent(key, value, true, jsonConfig);
@@ -812,6 +822,14 @@ public final class JSONObject extends AbstractJSON implements JSON, Map<String, 
             } catch (JSONException jsone) {
                 fireErrorEvent(jsone, jsonConfig);
                 throw jsone;
+            } catch (StackOverflowError soe) {
+                // Only the outermost frame (depth 1 while this frame is still counted) converts it.
+                if (tokener.getNestingDepth() <= 1) {
+                    throw new JSONException("Maximum nesting depth exceeded (stack overflow)", soe);
+                }
+                throw soe;
+            } finally {
+                tokener.exitNesting();
             }
         }
 
@@ -2555,6 +2573,33 @@ public final class JSONObject extends AbstractJSON implements JSON, Map<String, 
             ja.element(this.opt(names.getString(i)));
         }
         return ja;
+    }
+
+    /** Replaces the value of an existing key without processing it, keeping the key order. */
+    void replaceParsedChild(String key, Object child) {
+        this.properties.put(key, child);
+    }
+
+    /**
+     * Stores an already-parsed JSONObject/JSONArray child without copying it,
+     * mirroring the semantics of element()/accumulateInternal() for parsed
+     * values (duplicate keys are merged into an array).
+     */
+    void putParsedChild(String key, Object child, JsonConfig jsonConfig) {
+        verifyIsNull();
+        if (!properties.containsKey(key)) {
+            _setInternal(key, child, jsonConfig);
+            return;
+        }
+        Object o = properties.get(key);
+        if (o instanceof JSONArray) {
+            ((JSONArray) o).addParsedChild(child);
+        } else {
+            JSONArray merged = new JSONArray();
+            merged.addParsedChild(o);
+            merged.addParsedChild(child);
+            _setInternal(key, merged, jsonConfig);
+        }
     }
 
     private JSONObject accumulateInternal(String key, Object value, JsonConfig jsonConfig) {

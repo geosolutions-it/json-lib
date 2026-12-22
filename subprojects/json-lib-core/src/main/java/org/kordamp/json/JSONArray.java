@@ -1140,6 +1140,7 @@ public final class JSONArray extends AbstractJSON implements JSON, List<Object>,
             JSONArray jsonArray = new JSONArray();
             int index = 0;
 
+            tokener.enterNesting();
             try {
                 if (tokener.nextClean() != '[') {
                     throw tokener.syntaxError("A JSONArray text must start with '['");
@@ -1158,7 +1159,13 @@ public final class JSONArray extends AbstractJSON implements JSON, List<Object>,
                     } else {
                         tokener.back();
                         Object v = tokener.nextValue(jsonConfig);
-                        if (!JSONUtils.isFunctionHeader(v)) {
+                        if ((v instanceof JSONObject || v instanceof JSONArray)
+                            && jsonConfig.findJsonValueProcessor(v.getClass()) == null) {
+                            // Already-parsed child: add directly, avoiding the
+                            // deep copy done by processValue()/toJSON().
+                            jsonArray.addParsedChild(v);
+                            fireElementAddedEvent(index, jsonArray.get(index++), jsonConfig);
+                        } else if (!JSONUtils.isFunctionHeader(v)) {
                             // Parsed JSON text should not go through
                             // programmatic single-quote normalization.
                             jsonArray.addValue(v, jsonConfig, false);
@@ -1217,6 +1224,14 @@ public final class JSONArray extends AbstractJSON implements JSON, List<Object>,
             } catch (JSONException jsone) {
                 fireErrorEvent(jsone, jsonConfig);
                 throw jsone;
+            } catch (StackOverflowError soe) {
+                // Only the outermost frame (depth 1 while this frame is still counted) converts it.
+                if (tokener.getNestingDepth() <= 1) {
+                    throw new JSONException("Maximum nesting depth exceeded (stack overflow)", soe);
+                }
+                throw soe;
+            } finally {
+                tokener.exitNesting();
             }
         }
 
@@ -2542,6 +2557,11 @@ public final class JSONArray extends AbstractJSON implements JSON, List<Object>,
             elements.add(str);
         }
         return this;
+    }
+
+    /** Adds an already-parsed child without processing or copying it. */
+    void addParsedChild(Object child) {
+        this.elements.add(child);
     }
 
     /**
