@@ -34,6 +34,7 @@ import org.kordamp.json.JSONFunction;
 import org.kordamp.json.JSONNull;
 import org.kordamp.json.JSONObject;
 import org.kordamp.json.JsonConfig;
+import org.kordamp.json.ParsedChildren;
 import org.kordamp.json.util.JSONUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -91,6 +92,107 @@ public class XMLSerializer {
     private static final String[] EMPTY_ARRAY = new String[0];
     private static final String JSON_PREFIX = "json_";
     private static final Logger LOG = LoggerFactory.getLogger(XMLSerializer.class);
+    /**
+     * System property that re-enables DOCTYPE declarations when set to
+     * {@code true}. External entities and external DTDs stay disabled either way.
+     */
+    public static final String ALLOW_DOCTYPE_PROPERTY = "json.xml.allowDoctype";
+
+    /**
+     * Creates a XOM Builder backed by a hardened SAX parser (XXE protection).
+     */
+    private static Builder newSecureBuilder() throws Exception {
+        boolean allowDoctype = Boolean.getBoolean(ALLOW_DOCTYPE_PROPERTY);
+        javax.xml.parsers.SAXParserFactory factory = javax.xml.parsers.SAXParserFactory.newInstance();
+        factory.setNamespaceAware(true);
+        factory.setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true);
+        setFeatureQuietly(factory, "http://apache.org/xml/features/disallow-doctype-decl", !allowDoctype, !allowDoctype);
+        setFeatureQuietly(factory, "http://xml.org/sax/features/external-general-entities", false, true);
+        setFeatureQuietly(factory, "http://xml.org/sax/features/external-parameter-entities", false, true);
+        setFeatureQuietly(factory, "http://apache.org/xml/features/nonvalidating/load-external-dtd", false, true);
+        org.xml.sax.XMLReader reader = factory.newSAXParser().getXMLReader();
+        // XOM expects namespace-prefixes so that xmlns attributes/prefixes are reported like its default parser.
+        reader.setFeature("http://xml.org/sax/features/namespace-prefixes", true);
+        // Never resolve anything external.
+        reader.setEntityResolver((publicId, systemId) -> new org.xml.sax.InputSource(new StringReader("")));
+        return new Builder(reader);
+    }
+
+    private static void setFeatureQuietly(javax.xml.parsers.SAXParserFactory factory, String feature, boolean value, boolean required) throws Exception {
+        try {
+            factory.setFeature(feature, value);
+        } catch (javax.xml.parsers.ParserConfigurationException | org.xml.sax.SAXException e) {
+            if (required) {
+                throw e;
+            }
+            LOG.debug("XML parser does not support feature {}", feature);
+        }
+    }
+
+    /**
+     * System property holding the maximum XML element nesting depth accepted by {@link #read(String)}.
+     */
+    public static final String MAX_DEPTH_PROPERTY = "json.xml.maxDepth";
+    /**
+     * Default maximum element nesting depth.
+     */
+    static final int DEFAULT_MAX_DEPTH = 512;
+    /**
+     * Hard upper bound for the nesting depth, whatever the property says.
+     */
+    static final int HARD_MAX_DEPTH = 1000;
+
+    /**
+     * Resolves {@value #MAX_DEPTH_PROPERTY}: missing, non-numeric, zero or negative values
+     * fall back to {@value #DEFAULT_MAX_DEPTH}; values above {@value #HARD_MAX_DEPTH} are clamped to it.
+     */
+    static int resolveMaxDepth() {
+        String value = System.getProperty(MAX_DEPTH_PROPERTY);
+        if (value == null) {
+            return DEFAULT_MAX_DEPTH;
+        }
+        String trimmed = value.trim();
+        long parsed;
+        try {
+            parsed = Long.parseLong(trimmed);
+        } catch (NumberFormatException e) {
+            // all digits but out of long range: it is above the cap
+            if (trimmed.matches("\\+?\\d+")) {
+                return HARD_MAX_DEPTH;
+            }
+            return DEFAULT_MAX_DEPTH;
+        }
+        if (parsed <= 0) {
+            return DEFAULT_MAX_DEPTH;
+        }
+        return (int) Math.min(parsed, HARD_MAX_DEPTH);
+    }
+
+    /**
+     * Per-call state for the recursive XML to JSON conversion. One instance per read() call,
+     * so XMLSerializer instances can be shared between threads.
+     */
+    private static final class ReadContext {
+        private final int maxDepth;
+        // the root element is open from the start
+        private int depth = 1;
+
+        ReadContext(int maxDepth) {
+            this.maxDepth = maxDepth;
+        }
+
+        void enter() {
+            depth++;
+            if (depth > maxDepth) {
+                throw new JSONException("Maximum XML nesting depth exceeded (" + maxDepth + ")");
+            }
+        }
+
+        void exit() {
+            depth--;
+        }
+    }
+
     /**
      * the name for an JSONArray Element
      */
@@ -568,21 +670,22 @@ public class XMLSerializer {
      */
     public JSON read(String xml) {
         JSON json = null;
+        ReadContext ctx = new ReadContext(resolveMaxDepth());
         try {
-            Document doc = new Builder().build(new StringReader(xml));
+            Document doc = newSecureBuilder().build(new StringReader(xml));
             Element root = doc.getRootElement();
             if (isNullObject(root)) {
                 return JSONNull.getInstance();
             }
             String defaultType = getType(root, JSONTypes.STRING);
             if (isArray(root, true)) {
-                json = processArrayElement(root, defaultType);
+                json = processArrayElement(root, defaultType, ctx);
                 if (forceTopLevelObject) {
                     String key = removeNamespacePrefix(root.getQualifiedName());
                     json = new JSONObject().element(key, json);
                 }
             } else {
-                json = processObjectElement(root, defaultType);
+                json = processObjectElement(root, defaultType, ctx);
                 if (forceTopLevelObject) {
                     String key = removeNamespacePrefix(root.getQualifiedName());
                     json = new JSONObject().element(key, json);
@@ -590,6 +693,8 @@ public class XMLSerializer {
             }
         } catch (JSONException jsone) {
             throw jsone;
+        } catch (StackOverflowError soe) {
+            throw new JSONException("Maximum nesting depth exceeded (stack overflow)", soe);
         } catch (Exception e) {
             throw new JSONException(e);
         }
@@ -1074,7 +1179,7 @@ public class XMLSerializer {
         return namespaceLenient ? new CustomElement(name) : new Element(name);
     }
 
-    private JSON processArrayElement(Element element, String defaultType) {
+    private JSON processArrayElement(Element element, String defaultType, ReadContext ctx) {
         JSONArray jsonArray = new JSONArray();
         // process children (including text)
         int childCount = element.getChildCount();
@@ -1086,7 +1191,12 @@ public class XMLSerializer {
                     jsonArray.element(text.getValue());
                 }
             } else if (child instanceof Element) {
-                setValue(jsonArray, (Element) child, defaultType);
+                ctx.enter();
+                try {
+                    setValue(jsonArray, (Element) child, defaultType, ctx);
+                } finally {
+                    ctx.exit();
+                }
             }
         }
         if (keepArrayName) {
@@ -1113,7 +1223,7 @@ public class XMLSerializer {
                 if (arrayName == null) {
                     return jsonArray;
                 }
-                result.put(arrayName, jsonArray);
+                ParsedChildren.accumulate(result, arrayName, jsonArray);
                 return result;
             }
         } else if ((forcedArrayElements != null) ? forcedArrayElements.contains(element.getQualifiedName()) : false) {
@@ -1134,13 +1244,13 @@ public class XMLSerializer {
         return jsonArray;
     }
 
-    private Object processElement(Element element, String type) {
+    private Object processElement(Element element, String type, ReadContext ctx) {
         if (isNullObject(element)) {
             return JSONNull.getInstance();
         } else if (isArray(element, false)) {
-            return processArrayElement(element, type);
+            return processArrayElement(element, type, ctx);
         } else if (isObject(element, false)) {
-            return processObjectElement(element, type);
+            return processObjectElement(element, type, ctx);
         } else {
             return trimSpaceFromValue(element.getValue());
         }
@@ -1330,7 +1440,7 @@ public class XMLSerializer {
         return target;
     }
 
-    private JSON processObjectElement(Element element, String defaultType) {
+    private JSON processObjectElement(Element element, String defaultType, ReadContext ctx) {
         if (isNullObject(element)) {
             return JSONNull.getInstance();
         }
@@ -1375,7 +1485,12 @@ public class XMLSerializer {
                     setOrAccumulate(jsonObject, "#text", trimSpaceFromValue(text.getValue()));
                 }
             } else if (child instanceof Element) {
-                setValue(jsonObject, (Element) child, defaultType);
+                ctx.enter();
+                try {
+                    setValue(jsonObject, (Element) child, defaultType, ctx);
+                } finally {
+                    ctx.exit();
+                }
             }
         }
 
@@ -1391,24 +1506,23 @@ public class XMLSerializer {
     }
 
     private void setOrAccumulate(JSONObject jsonObject, String key, Object value) {
-        if (jsonObject.has(key)) {
-            jsonObject.accumulate(key, value);
+        boolean repeated = jsonObject.has(key);
+        ParsedChildren.accumulate(jsonObject, key, value);
+        if (repeated) {
             Object val = jsonObject.get(key);
             if (val instanceof JSONArray) {
                 ((JSONArray) val).setExpandElements(true);
             }
-        } else {
-            jsonObject.element(key, value);
         }
     }
 
-    private void setValue(JSONArray jsonArray, Element element, String defaultType) {
+    private void setValue(JSONArray jsonArray, Element element, String defaultType, ReadContext ctx) {
         String clazz = getClass(element);
         String type = getType(element);
         type = (type == null) ? defaultType : type;
 
         if (hasNamespaces(element) && !skipNamespaces) {
-            jsonArray.element(simplifyValue(null, processElement(element, type)));
+            ParsedChildren.append(jsonArray, simplifyValue(null, processElement(element, type, ctx)));
             return;
         } else if (element.getAttributeCount() > 0) {
             if (isFunction(element)) {
@@ -1419,7 +1533,7 @@ public class XMLSerializer {
                 jsonArray.element(new JSONFunction(params, text));
                 return;
             } else {
-                jsonArray.element(simplifyValue(null, processElement(element, type)));
+                ParsedChildren.append(jsonArray, simplifyValue(null, processElement(element, type, ctx)));
                 return;
             }
         }
@@ -1427,10 +1541,10 @@ public class XMLSerializer {
         boolean classProcessed = false;
         if (clazz != null) {
             if (clazz.compareToIgnoreCase(JSONTypes.ARRAY) == 0) {
-                jsonArray.element(processArrayElement(element, type));
+                ParsedChildren.append(jsonArray, processArrayElement(element, type, ctx));
                 classProcessed = true;
             } else if (clazz.compareToIgnoreCase(JSONTypes.OBJECT) == 0) {
-                jsonArray.element(simplifyValue(null, processObjectElement(element, type)));
+                ParsedChildren.append(jsonArray, simplifyValue(null, processObjectElement(element, type, ctx)));
                 classProcessed = true;
             }
         }
@@ -1468,11 +1582,11 @@ public class XMLSerializer {
                     JsonConfig config = new JsonConfig();
                     config.setParseJsonLiterals(parseJsonLiterals);
                     if (isArray(element, false)) {
-                        JSON value = processArrayElement(element, defaultType);
-                        jsonArray.element(value, config);
+                        JSON value = processArrayElement(element, defaultType, ctx);
+                        ParsedChildren.append(jsonArray, value);
                     } else if (isObject(element, false)) {
-                        jsonArray.element(simplifyValue(null, processObjectElement(element,
-                            defaultType)), config);
+                        ParsedChildren.append(jsonArray, simplifyValue(null, processObjectElement(element,
+                            defaultType, ctx)));
                     } else {
                         jsonArray.element(trimSpaceFromValue(element.getValue()), config);
                     }
@@ -1481,7 +1595,7 @@ public class XMLSerializer {
         }
     }
 
-    private void setValue(JSONObject jsonObject, Element element, String defaultType) {
+    private void setValue(JSONObject jsonObject, Element element, String defaultType, ReadContext ctx) {
         String clazz = getClass(element);
         String type = getType(element);
         type = (type == null) ? defaultType : type;
@@ -1490,7 +1604,7 @@ public class XMLSerializer {
         String key = removeNamespacePrefix(element.getQualifiedName());
         if (hasNamespaces(element) && !skipNamespaces) {
             setOrAccumulate(jsonObject, key, simplifyValue(jsonObject,
-                processElement(element, type)));
+                processElement(element, type, ctx)));
             return;
         } else if (element.getAttributeCount() > 0) {
             if (isFunction(element)) {
@@ -1509,11 +1623,11 @@ public class XMLSerializer {
         boolean classProcessed = false;
         if (clazz != null) {
             if (clazz.compareToIgnoreCase(JSONTypes.ARRAY) == 0) {
-                setOrAccumulate(jsonObject, key, processArrayElement(element, type));
+                setOrAccumulate(jsonObject, key, processArrayElement(element, type, ctx));
                 classProcessed = true;
             } else if (clazz.compareToIgnoreCase(JSONTypes.OBJECT) == 0) {
                 setOrAccumulate(jsonObject, key, simplifyValue(jsonObject, processObjectElement(
-                    element, type)));
+                    element, type, ctx)));
                 classProcessed = true;
             }
         }
@@ -1553,10 +1667,10 @@ public class XMLSerializer {
                         element.getChildCount() == 0 && element.getChildElements().size() == 0) {
                         setOrAccumulate(jsonObject, key, "");
                     } else if (isArray(element, false)) {
-                        setOrAccumulate(jsonObject, key, processArrayElement(element, defaultType));
+                        setOrAccumulate(jsonObject, key, processArrayElement(element, defaultType, ctx));
                     } else if (isObject(element, false)) {
                         setOrAccumulate(jsonObject, key, simplifyValue(jsonObject,
-                            processObjectElement(element, defaultType)));
+                            processObjectElement(element, defaultType, ctx)));
                     } else {
                         String value;
                         if (keepCData && isCData(element)) {

@@ -240,6 +240,11 @@ abstract class AbstractJSON implements JSON {
         }
     }
 
+    /** Forgets all instances tracked for cycle detection on this thread. */
+    static void clearInstances() {
+        getCycleSet().clear();
+    }
+
     /**
      * Removes a reference for cycle detection check.
      */

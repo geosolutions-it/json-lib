@@ -21,7 +21,7 @@ Options:
 
 Examples:
   scripts/publish-geosolutions.sh
-  scripts/publish-geosolutions.sh --version 3.2.0-limit-fix
+  scripts/publish-geosolutions.sh --version 3.2.1-limit-fix
   scripts/publish-geosolutions.sh --remote-base /net/sf/json-lib/json-lib
   scripts/publish-geosolutions.sh --dry-run
 EOF

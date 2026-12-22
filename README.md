@@ -1,4 +1,4 @@
-# Json-lib GeoServer Fork (`3.2.0-limit-fix`)
+# Json-lib GeoServer Fork (`3.2.1-limit-fix`)
 
 This branch is based on json-lib `3.2.0` and includes GeoServer compatibility and operational fixes used in previous `2.x` maintenance work.
 

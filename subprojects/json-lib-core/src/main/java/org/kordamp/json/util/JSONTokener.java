@@ -46,6 +46,32 @@ public class JSONTokener {
     private static volatile boolean legacyNumberCoercionEnabled =
         Boolean.parseBoolean(System.getProperty(LEGACY_NUMBER_COERCION_PROPERTY, "true"));
 
+    /** Default maximum nesting depth accepted by the parser. */
+    static final int PARSER_MAXDEPTH_DEFAULT = 512;
+    /**
+     * Hard upper bound for json.parser.maxDepth. Close to this bound a 1 MB thread stack can still
+     * overflow, depending on the JVM and on how much of the stack the caller already uses; the
+     * overflow is then reported as a JSONException. The default of 512 leaves more headroom at
+     * 1 MB, but can overflow too on 512 KB stacks.
+     */
+    static final int PARSER_MAXDEPTH_ALLOWED = 1000;
+    /** Default maximum length of a numeric token. */
+    static final int PARSER_MAXNUMBERLENGTH_DEFAULT = 1000;
+    /** Hard upper bound for json.parser.maxNumberLength. */
+    static final int PARSER_MAXNUMBERLENGTH_ALLOWED = 1000000;
+    /**
+     * Limit applied by {@link #checkNumberResult(Number)} to a BigDecimal's scale and to
+     * (precision - scale). Accepted range: |scale| &lt;= 10000 and |precision - scale| &lt;= 10000.
+     * For a value with one significant digit this admits magnitudes from 1e-10000 up to 1e9999;
+     * 1e10000 is rejected because its precision - scale is 10001. The positive exponent limit
+     * is 9999 for any number of digits; the negative limit shrinks as digits are added.
+     */
+    static final int MAX_BIGDECIMAL_MAGNITUDE = 10000;
+
+    private int depth;
+    private final int maxDepth = readIntProperty("json.parser.maxDepth", PARSER_MAXDEPTH_DEFAULT, PARSER_MAXDEPTH_ALLOWED);
+    private final int maxNumberLength = readIntProperty("json.parser.maxNumberLength", PARSER_MAXNUMBERLENGTH_DEFAULT, PARSER_MAXNUMBERLENGTH_ALLOWED);
+
     /**
      * The index of the next character.
      */
@@ -346,6 +372,67 @@ public class JSONTokener {
     }
 
     /**
+     * Reads a positive integer system property. Numeric values above {@code hardCap}
+     * (including values beyond Integer.MAX_VALUE) are clamped to {@code hardCap}.
+     * Non-numeric, zero and negative values return {@code defaultValue}.
+     */
+    private static int readIntProperty(String name, int defaultValue, int hardCap) {
+        String value = System.getProperty(name);
+        if (value == null) {
+            return defaultValue;
+        }
+        try {
+            java.math.BigInteger v = new java.math.BigInteger(value.trim());
+            if (v.signum() <= 0) {
+                return defaultValue;
+            }
+            if (v.compareTo(java.math.BigInteger.valueOf(hardCap)) > 0) {
+                return hardCap;
+            }
+            return v.intValue();
+        } catch (NumberFormatException e) {
+            return defaultValue;
+        }
+    }
+
+    /**
+     * Returns the current nesting depth (number of open object/array levels).
+     */
+    public int getNestingDepth() {
+        return depth;
+    }
+
+    /**
+     * Must be called when starting to parse a nested object/array; every call
+     * must be paired with {@link #exitNesting()} in a finally block.
+     *
+     * @throws JSONException if the maximum nesting depth is exceeded
+     */
+    public void enterNesting() {
+        if (depth >= maxDepth) {
+            throw new JSONException("Maximum nesting depth exceeded (" + maxDepth + ")");
+        }
+        depth++;
+    }
+
+    public void exitNesting() {
+        if (depth > 0) {
+            depth--;
+        }
+    }
+
+    private static void checkNumberResult(Number n) {
+        if (n instanceof java.math.BigDecimal) {
+            java.math.BigDecimal bd = (java.math.BigDecimal) n;
+            long scale = bd.scale();
+            long precisionMinusScale = (long) bd.precision() - scale;
+            if (Math.abs(scale) > MAX_BIGDECIMAL_MAGNITUDE || Math.abs(precisionMinusScale) > MAX_BIGDECIMAL_MAGNITUDE) {
+                throw new JSONException("Number exponent/scale out of range");
+            }
+        }
+    }
+
+    /**
      * Get the next value. The value can be a Boolean, Double, Integer,
      * JSONArray, JSONObject, Long, or String, or the JSONObject.NULL object.
      *
@@ -427,6 +514,11 @@ public class JSONTokener {
        */
 
         if ((b >= '0' && b <= '9') || b == '.' || b == '-' || b == '+') {
+            if (s.length() > maxNumberLength) {
+                throw new JSONException("Numeric token too long (" + s.length() + " > " + maxNumberLength + ")");
+            }
+            // NOTE: leading-zero tokens such as "010" are deliberately still
+            // parsed as octal (legacy json-lib behavior kept for compatibility).
             if (b == '0') {
                 if (s.length() > 2 && (s.charAt(1) == 'x' || s.charAt(1) == 'X')) {
                     try {
@@ -443,11 +535,14 @@ public class JSONTokener {
                 }
             }
 
+            Number number;
             try {
-                return createNumber(s);
+                number = createNumber(s);
             } catch (Exception e) {
                 return s;
             }
+            checkNumberResult(number);
+            return number;
         }
 
         if (JSONUtils.isFunctionHeader(s) || JSONUtils.isFunction(s)) {
